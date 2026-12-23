@@ -13,6 +13,20 @@ index 1bf6994..8fbcc26 100644
  			continue
  		}
  		tBytes, err := os.ReadFile(filepath.Join(z, "temp"))
+diff --git a/agent/http_middleware.go b/agent/http_middleware.go
+index 1a8bea5..176aa62 100644
+--- a/agent/http_middleware.go
++++ b/agent/http_middleware.go
+@@ -227,7 +227,8 @@ func securityMiddleware(next http.Handler) http.Handler {
+ 		isSideEffect := strings.HasPrefix(r.URL.Path, "/api/") && (r.Method != http.MethodGet && r.Method != http.MethodHead || strings.HasSuffix(r.URL.Path, "/stream"))
+ 		if isSideEffect {
+ 			origin := r.Header.Get("Origin")
+-			if !(origin == "" && r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Site") == "same-origin") && !isSameOrigin(origin, r) {
++			secFetchSite := r.Header.Get("Sec-Fetch-Site")
++			if !(origin == "" && r.Method == http.MethodGet && (secFetchSite == "same-origin" || secFetchSite == "")) && !isSameOrigin(origin, r) {
+ 				writeAPIError(w, http.StatusForbidden, httpx.CodeForbidden, "cross-origin request blocked")
+ 				return
+ 			}
 diff --git a/agent/live_rates.go b/agent/live_rates.go
 index 64e88fc..db3509e 100644
 --- a/agent/live_rates.go

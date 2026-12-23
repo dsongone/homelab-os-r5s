@@ -36,6 +36,7 @@
 |---|---|
 | `agent/collect_host.go` | `readCPUTempCPtr` 的温区 type 判断同时接受 `x86_pkg_temp` 与 `cpu-thermal` |
 | `agent/live_rates.go` | `mihomoRSS` 的 pidof 依次尝试 `mihomo`、`clash_meta`、`clash`，首个单 PID 命中即用 |
+| `agent/http_middleware.go` | 同源校验放宽：无 Origin 且无 Sec-Fetch-Site 的 GET 放行（修 Safari 的 EventSource 被 403） |
 
 应用：`git apply r5s-patches.patch`（在上游仓库根目录）。
 
@@ -112,6 +113,30 @@ MIHOMO_SECRET=<本机读取> TZ=CST-8 setsid /mnt/data/homelab/app/homelab-agent
 - `probeTargets.pingHosts`：光猫地址与一个国内公共 DNS（如 223.5.5.5）。
 - `probeTargets.proxyGroups`：填 OpenClash 里实际在用的策略组（本次：自建VPS、自动故障转移、
   YouTube高速；未加 GLOBAL，避免对同一出口重复探测）。
+
+## 代理测速适配（2026-12-23 晚补修，三层）
+
+「即时测速 → 代理」起初不可用，逐层定位后修通（实测下载 503 Mbps / 上传 48.7 Mbps，走自建节点）：
+
+1. **代理认证**：上游测速代码只从 Nikki 的 UCI 读代理端口与账号密码
+   （`nikki.mixin.mixed_port`、`nikki.@authentication[0]`），缺省 7890 且无认证；
+   本机 OpenClash 的 7890 带认证 → 代理回 407，测速流中断。
+   修法：把 OpenClash 运行时配置里的 `authentication` 镜像写入上述 nikki UCI 键
+   （脚本 `sync-openclash-auth.sh`，在路由器本机执行、凭据不出本机）；
+   以后改了 OpenClash 的代理认证，重跑一次该脚本即可。
+2. **测速分组**：上游设计为测速时临时切换 `speedTest.proxyGroup` 指定的 Selector、
+   测完恢复；site.json 没填此字段时只测延迟、不测吞吐（结果 `routed:false`）。
+   修法：site.json 加 `"speedTest": {"proxyGroup": "自建VPS"}`，重启 agent 生效
+   （site.json 只在启动时加载）。
+3. **Safari 403**：中间件对 `/stream` 结尾的 GET 做同源校验，无 Origin 时只认
+   `Sec-Fetch-Site: same-origin`；Safari 的 EventSource 两个头都不发 → 403 →
+   前端报「代理测速流连接中断」（Chrome/火狐的请求头组合不同程度受影响）。
+   修法：补丁 3（`agent/http_middleware.go`）——无 Origin 且无 Sec-Fetch-Site 的
+   GET 一并放行（其余校验不动，仍有登录会话兜底）。
+   排查对照：无头请求 403、带任一头通过；curl 全程正常，只有浏览器中招。
+
+补丁已更新为三件套（见 r5s-patches.patch，+14/-5）；三补丁版二进制
+sha256 前缀 `ab6f383d`，路由器上旧版备份为 `homelab-agent.bak-20261223`。
 
 ## 已知小瑕疵（仅显示层，数据真实）
 

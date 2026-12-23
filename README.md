@@ -1,0 +1,133 @@
+# homelab-os 适配 NanoPi R5S 实录
+
+把 [imetn/homelab-os](https://github.com/imetn/homelab-os)（作者机型：x86-64 六网口网关 + 小米 AP）
+适配到 **FriendlyElec NanoPi R5S（RK3568 / arm64）+ ImmortalWrt + OpenClash** 的全过程记录。
+2026-12-23 实机验证通过：局域网页面显示真实设备、WAN 吞吐、CPU 温度与代理状态。
+
+> 本仓库只含适配文档、补丁与脱敏示例配置。不含任何真实 IP 段规划细节以外的凭据：
+> 无密码、无 Mihomo 密钥、无真实 site.json（示例均为占位值）。
+
+## 目标环境（实测）
+
+| 项 | 值 |
+|---|---|
+| 板型 | FriendlyElec NanoPi R5S（`/proc/device-tree/model` 确认） |
+| 系统 | ImmortalWrt 24.10.6（rockchip/armv8，aarch64） |
+| 内存 | 4 GB |
+| WAN | eth0 DHCP（光猫拨号，光猫路由模式；非 PPPoE） |
+| LAN | br-lan（eth1 + eth2），网关 192.168.2.1，网段 192.168.2.0/24 |
+| 代理 | OpenClash 0.47.071（Meta 内核，进程名 `clash`，外部控制 127.0.0.1:9090，已设密钥） |
+| AP | 小米 AX6000（原厂固件，未解锁 SSH → Wi-Fi 采集未启用） |
+| 数据盘 | 板载 eMMC 未用分区 mmcblk1p3（26.8 GiB）格式化 ext4 挂载到 /mnt/data |
+
+## 与上游假设的差异（适配点）
+
+1. **架构**：上游部署脚本写死 `GOARCH=amd64` 并拒绝非 x86_64 主机 → 改为交叉编译 arm64（见下）。
+2. **温区名**：上游读 CPU 温度只认 `x86_pkg_temp`，R5S 是 `cpu-thermal` → 补丁 1。
+3. **代理进程名**：上游用 `pidof mihomo` 找内核进程算内存，OpenClash 的进程叫 `clash` → 补丁 2。
+4. **代理对接**：无需换 Nikki。上游 agent 只通过 Mihomo HTTP 接口（`-mihomo-url` + 密钥）读数据，
+   OpenClash 内核即 Mihomo，填 127.0.0.1:9090 与其密钥即可。
+5. **数据盘**：上游默认 /mnt/nvme-docker → 本机用 eMMC 空闲分区 /mnt/data，路径在 site.json 里改。
+6. **WAN 模式**：上游主测 PPPoE；本机为光猫路由 + DHCP，上游的 WAN 设备动态探测可直接工作（仅 UI 文案仍显示 PPPoE）。
+
+## 补丁（r5s-patches.patch，基于上游 commit 3677d934）
+
+| 文件 | 改动 |
+|---|---|
+| `agent/collect_host.go` | `readCPUTempCPtr` 的温区 type 判断同时接受 `x86_pkg_temp` 与 `cpu-thermal` |
+| `agent/live_rates.go` | `mihomoRSS` 的 pidof 依次尝试 `mihomo`、`clash_meta`、`clash`，首个单 PID 命中即用 |
+
+应用：`git apply r5s-patches.patch`（在上游仓库根目录）。
+
+## 构建（Mac 上交叉编译）
+
+```bash
+git clone https://github.com/imetn/homelab-os && cd homelab-os
+git apply r5s-patches.patch
+
+# 前端
+pnpm install --frozen-lockfile
+pnpm build            # 产物 dist/（约 2.4 MB）
+
+# 后端：沿用 deploy/deploy-from-mac.sh 的参数，仅改 GOARCH 与产物名
+cd agent
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" \
+  -o ../deploy/bin/homelab-agent-linux-arm64 .
+# 验证：file 产物应为 ELF 64-bit ARM aarch64, statically linked
+# 本次实测产物：17,498,272 bytes
+```
+
+## 路由器侧准备
+
+```bash
+# 1) 先备份现有配置（在 Mac 上保存好再继续）
+#    LuCI → 系统 → 备份/升级 → 生成备份，或 sysupgrade -b
+
+# 2) 格式化空白分区并持久挂载（动手前用 blkid 确认目标分区无文件系统、未挂载）
+mkfs.ext4 -L homelab-data /dev/mmcblk1p3
+# 用 block mount 写 fstab（按 UUID 挂到 /mnt/data，enabled=1），/sbin/block mount 立即生效，无需重启
+
+# 3) 目录
+mkdir -p /mnt/data/homelab/app /mnt/data/homelab/data
+```
+
+## 部署与试运行
+
+```bash
+# 上传二进制与前端（scp 到路由器），上传后 sha256sum 与构建端比对一致再运行
+#   二进制 → /mnt/data/homelab/app/homelab-agent（chmod +x）
+#   dist/   → /mnt/data/homelab/app/dist/
+
+# 写 /mnt/data/homelab/data/site.json（结构见 site.r5s.example.json，填本机真实值，权限 600）
+
+# 初始化控制台登录（口令只在本机终端输入，不经任何聊天/文件传递）
+./homelab-agent --init-auth -out /mnt/data/homelab/data/auth.json
+
+# 试运行：MIHOMO_SECRET 从本机 OpenClash 配置读取后注入环境变量（不打印）
+# ImmortalWrt 的 BusyBox 无 nohup，用 setsid 脱离会话；只绑 LAN 地址，不要绑 0.0.0.0
+MIHOMO_SECRET=<本机读取> TZ=CST-8 setsid /mnt/data/homelab/app/homelab-agent \
+  -listen 192.168.2.1:4180 \
+  -static /mnt/data/homelab/app/dist \
+  -data   /mnt/data/homelab/data \
+  -mihomo-url http://127.0.0.1:9090 \
+  > /mnt/data/homelab/data/agent.log 2>&1 &
+```
+
+验证：`curl http://192.168.2.1:4180/api/v1/health` 应返回
+`{"host":"NanoPi-R5S","mode":"live","ok":true,...}`（host 为 site.json 里的 hostName，
+说明读的是本机配置而非示例值）。
+
+浏览器打开 `http://192.168.2.1:4180` 登录后对数（本次实测）：
+终端 12 台、WAN 实时吞吐曲线、CPU 温度 34°C、代理内核 81 连接、
+探测延迟（本地 ~2ms / 直连 ~12ms / 代理出口 ~200ms）。整机负载 CPU 2.6%、内存 0.4/3.8 GB。
+
+## site.json 要点（相对示例的改法）
+
+- `gatewayIp` / `lanSubnet` / `allowedHosts`：填本机 LAN 实际值。
+- `modemIp`：光猫地址（WAN 侧上级）。
+- `driveRoots`：只留一项指向 /mnt/data；`storageMounts.primaryMount=/mnt/data`、
+  `routerDataDir=/mnt/data/homelab/data`。
+- `apNodes`：AX6000 填实际地址即可；`sshHost` 留空 = Wi-Fi 采集关闭（页面无线栏为空，属预期）。
+  以后解锁 AX6000 的 SSH 后，按上游格式补 sshHost/sshKeyPath 与 radios（wl0=5G、wl1=2.4G）再启用。
+- `probeTargets.pingHosts`：光猫地址与一个国内公共 DNS（如 223.5.5.5）。
+- `probeTargets.proxyGroups`：填 OpenClash 里实际在用的策略组（本次：自建VPS、自动故障转移、
+  YouTube高速；未加 GLOBAL，避免对同一出口重复探测）。
+
+## 已知小瑕疵（仅显示层，数据真实）
+
+- UI 把 WAN 标为「PPPoE」，实际是光猫 DHCP。
+- 代理行文案写「Nikki」，实际对接的是 OpenClash 的 Mihomo 内核。
+- 无线体验栏为空：AX6000 未解锁 SSH，未启用采集。
+
+## 安全边界
+
+- 控制台只绑 LAN 地址监听，未做任何公网暴露；外网查看如需另行设计通道（不要裸挂公网）。
+- 本次试运行未设置开机自启（setsid 手工拉起，重启即停），未实测暂停/限速等管控功能。
+- 所有密钥/口令只在本机终端与路由器本地文件间流转，不进聊天、不进本仓库。
+
+## 后续待办
+
+- [ ] procd 开机自启（含上游 guardian 守护）正式常驻
+- [ ] 解锁 AX6000 SSH，启用 Wi-Fi 信号/频段采集
+- [ ] 管控功能（暂停/限速）小范围实测
+- [ ] 外网查看通道（最后单独定）

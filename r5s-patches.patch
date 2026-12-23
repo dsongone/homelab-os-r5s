@@ -1,0 +1,38 @@
+diff --git a/agent/collect_host.go b/agent/collect_host.go
+index 1bf6994..8fbcc26 100644
+--- a/agent/collect_host.go
++++ b/agent/collect_host.go
+@@ -217,7 +217,9 @@ func readCPUTempCPtr(zoneGlob string) *float64 {
+ 		return nil
+ 	}
+ 	for _, z := range zones {
+-		if readTrim(filepath.Join(z, "type")) != "x86_pkg_temp" {
++		switch readTrim(filepath.Join(z, "type")) {
++		case "x86_pkg_temp", "cpu-thermal":
++		default:
+ 			continue
+ 		}
+ 		tBytes, err := os.ReadFile(filepath.Join(z, "temp"))
+diff --git a/agent/live_rates.go b/agent/live_rates.go
+index 64e88fc..db3509e 100644
+--- a/agent/live_rates.go
++++ b/agent/live_rates.go
+@@ -234,9 +234,15 @@ func (a *Agent) recordWAN(t int64, sys SystemTelemetry) []WANHour {
+ // /connections may omit memory entirely. Only report the local process RSS
+ // when a single matching process can be identified.
+ func mihomoRSS() float64 {
+-	out, err := cmdOutputTimeout(time.Second, "pidof", "mihomo")
+-	ids := strings.Fields(string(out))
+-	if err != nil || len(ids) != 1 {
++	var ids []string
++	for _, name := range []string{"mihomo", "clash_meta", "clash"} {
++		out, err := cmdOutputTimeout(time.Second, "pidof", name)
++		if err == nil && len(strings.Fields(string(out))) == 1 {
++			ids = strings.Fields(string(out))
++			break
++		}
++	}
++	if len(ids) != 1 {
+ 		return 0
+ 	}
+ 	pid, err := strconv.Atoi(ids[0])

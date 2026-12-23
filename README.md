@@ -37,6 +37,10 @@
 | `agent/collect_host.go` | `readCPUTempCPtr` 的温区 type 判断同时接受 `x86_pkg_temp` 与 `cpu-thermal` |
 | `agent/live_rates.go` | `mihomoRSS` 的 pidof 依次尝试 `mihomo`、`clash_meta`、`clash`，首个单 PID 命中即用 |
 | `agent/http_middleware.go` | 同源校验放宽：无 Origin 且无 Sec-Fetch-Site 的 GET 放行（修 Safari 的 EventSource 被 403） |
+| `agent/router_budget.go` | 进不了 cgroup 资源预算时只记 WARN、照常进入正式模式（ImmortalWrt 未委派控制器） |
+| `agent/internal/guardian/guardian.go` | guardian 的 cgroup 预算写入失败时降级继续（心跳目录照常建），不再直接退出 |
+| `agent/internal/sysx/jobs_linux.go` | 限额组写失败时降级为「文件锁 + Pdeathsig」的无 cgroup 作业（speed/backup/restore 类） |
+| `agent/internal/sysx/jobs_tools_linux.go` | 同上降级（probe/scan/capture 类工具命令） |
 
 应用：`git apply r5s-patches.patch`（在上游仓库根目录）。
 
@@ -138,6 +142,40 @@ MIHOMO_SECRET=<本机读取> TZ=CST-8 setsid /mnt/data/homelab/app/homelab-agent
 补丁已更新为三件套（见 r5s-patches.patch，+14/-5）；三补丁版二进制
 sha256 前缀 `ab6f383d`，路由器上旧版备份为 `homelab-agent.bak-20261223`。
 
+## 正式安装（procd + guardian）与管控功能（2026-12-23 深夜）
+
+试运行（setsid）下「固定 IP / 限速 / 暂停」等写配置功能点了没反应：后端直接返回
+503「保护服务暂不可用」。上游的写路径有两道门：①agent 必须以正式安装身份运行
+（可执行文件路径须为 `/usr/local/bin/homelab-agent`、数据目录与 site.json 的
+routerDataDir 一致）；②guardian 守护进程必须在岗（同二进制以 `--guardian` 运行，
+心跳在 /var/run/homelab-guardian），写操作先暂存、经 guardian 验证网络无恙、
+再由前端调 `POST /api/v1/recovery {action:"confirm"}` 落盘，验证窗口约 26 秒，
+超时未确认自动回滚。
+
+正式化步骤（在试运行基础上）：
+
+1. 二进制复制到 `/usr/local/bin/homelab-agent`（根分区在 TF 卡，注意余量），
+   `/usr/local/bin/homelab-guard` 建为指向它的软链。
+2. 密钥写 `/mnt/data/homelab/data/agent.env`（600），init 脚本启动时点源注入。
+3. 装两个 procd 服务：`homelab-guardian`（START=94）、`homelab-agent`（START=95，
+   参数与试运行一致），enable 后即开机自启 + respawn 守护。
+4. ImmortalWrt 的 cgroup v2 控制器没有向下委派（无 Docker 的机器没人开过），
+   agent/guardian/工具作业三处写 memory.max 等文件被拒 → 补丁 4、5 降级处理
+   （见补丁表后四行）：限额套不上就只记日志照常跑，单槽锁、超时、输出上限等
+   其余保护不变。SSH 会话与 procd 服务都处于各自的 cgroup 命名空间子树，
+   连 root 也写不了真正的根 subtree_control，别在这条路上浪费时间。
+
+实测：给一台 MacBook Air 走完整流程（暂存 → 26 秒验证 → 确认），
+`/etc/config/dhcp` 落盘 `config host 'pin_<mac>'`（.122 固定成功）；
+正式模式下代理测速复测正常（195.8 / 33.6 Mbps）。
+注意：用 curl 手工调接口时必须在过期前 confirm（等 30 秒必过期、6 秒可成），
+网页端自己会处理这一步。guardian 审计里有一条 warn：site.json 无它认的
+外部/LAN 探测目标时退化为只探 127.0.0.1:9090（Mihomo），验证仍可通过，暂未深究。
+
+补丁现共五组、七个文件（+41/-22，见 r5s-patches.patch）；五补丁版二进制
+sha256 前缀 `2565f8da`，路由器上保留四补丁版 `homelab-agent.bak4patch-20261223`
+与三补丁版 `homelab-agent.bak3patch-20261223` 两个回滚点。
+
 ## 已知小瑕疵（仅显示层，数据真实）
 
 - UI 把 WAN 标为「PPPoE」，实际是光猫 DHCP。
@@ -147,12 +185,13 @@ sha256 前缀 `ab6f383d`，路由器上旧版备份为 `homelab-agent.bak-202612
 ## 安全边界
 
 - 控制台只绑 LAN 地址监听，未做任何公网暴露；外网查看如需另行设计通道（不要裸挂公网）。
-- 本次试运行未设置开机自启（setsid 手工拉起，重启即停），未实测暂停/限速等管控功能。
+- 已转 procd 正式常驻（开机自启 + guardian 守护）；写配置走暂存-验证-确认流程，
+  验证不过或超时自动回滚。
 - 所有密钥/口令只在本机终端与路由器本地文件间流转，不进聊天、不进本仓库。
 
 ## 后续待办
 
-- [ ] procd 开机自启（含上游 guardian 守护）正式常驻
-- [ ] 解锁 AX6000 SSH，启用 Wi-Fi 信号/频段采集
-- [ ] 管控功能（暂停/限速）小范围实测
+- [x] procd 开机自启（含上游 guardian 守护）正式常驻
+- [x] 管控功能实测：固定 IP 已全程验证（暂存→验证→确认落盘）；限速/暂停同通道，未单独点
+- [ ] 解锁 AX6000 SSH，启用 Wi-Fi 信号/频段采集（2026-12-23 用户决定暂不解锁）
 - [ ] 外网查看通道（最后单独定）

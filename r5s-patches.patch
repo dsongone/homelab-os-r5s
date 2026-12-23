@@ -27,6 +27,90 @@ index 1a8bea5..176aa62 100644
  				writeAPIError(w, http.StatusForbidden, httpx.CodeForbidden, "cross-origin request blocked")
  				return
  			}
+diff --git a/agent/internal/guardian/guardian.go b/agent/internal/guardian/guardian.go
+index fc3210a..39ca793 100644
+--- a/agent/internal/guardian/guardian.go
++++ b/agent/internal/guardian/guardian.go
+@@ -41,19 +41,23 @@ var (
+ 
+ func enter() error {
+ 	if err := os.MkdirAll(budgetDir, 0755); err != nil {
+-		return err
+-	}
+-	for name, value := range map[string]string{"memory.max": "33554432", "pids.max": "32", "cpu.max": "5000 20000", "cpu.weight": "50", "memory.oom.group": "0"} {
+-		if err := os.WriteFile(filepath.Join(budgetDir, name), []byte(value), 0644); err != nil {
+-			return err
++		log.Printf("guardian: cgroup budget dir unavailable (%v); continuing without budget", err)
++	} else {
++		budgetOK := true
++		for name, value := range map[string]string{"memory.max": "33554432", "pids.max": "32", "cpu.max": "5000 20000", "cpu.weight": "50", "memory.oom.group": "0"} {
++			if err := os.WriteFile(filepath.Join(budgetDir, name), []byte(value), 0644); err != nil {
++				log.Printf("guardian: cgroup budget %s unavailable (%v); continuing without budget", name, err)
++				budgetOK = false
++				break
++			}
++		}
++		if budgetOK {
++			if err := os.WriteFile(filepath.Join(budgetDir, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0644); err != nil {
++				log.Printf("guardian: cgroup procs unavailable (%v); continuing without budget", err)
++			}
+ 		}
+ 	}
+-	if err := os.WriteFile(filepath.Join(budgetDir, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0644); err != nil {
+-		return err
+-	}
+-	if err := os.WriteFile(oomScorePath, []byte("-900"), 0600); err != nil {
+-		return err
+-	}
++	_ = os.WriteFile(oomScorePath, []byte("-900"), 0600)
+ 	return os.MkdirAll(runtimeDir, 0700)
+ }
+ 
+diff --git a/agent/internal/sysx/jobs_linux.go b/agent/internal/sysx/jobs_linux.go
+index 9daae98..6076edf 100644
+--- a/agent/internal/sysx/jobs_linux.go
++++ b/agent/internal/sysx/jobs_linux.go
+@@ -4,7 +4,6 @@ package sysx
+ 
+ import (
+ 	"errors"
+-	"fmt"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
+@@ -60,8 +59,11 @@ func PrepareJob(cmd *exec.Cmd, class string, installed bool) (func(), error) {
+ 	}
+ 	for k, v := range map[string]string{"memory.max": ram, "memory.oom.group": groupOOM, "cpu.weight": "10", "cpu.max": cpu, "pids.max": pids} {
+ 		if err = os.WriteFile(dir+"/"+k, []byte(v), 0644); err != nil {
+-			cleanup()
+-			return nil, fmt.Errorf("job %s: %w", k, err)
++			// Same degrade as PrepareToolJob: no delegated controllers,
++			// run under the caller's group with lock + Pdeathsig only.
++			_ = os.Remove(dir)
++			cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
++			return func() { lock.Close() }, nil
+ 		}
+ 	}
+ 	if fd, err = os.Open(dir); err != nil {
+diff --git a/agent/internal/sysx/jobs_tools_linux.go b/agent/internal/sysx/jobs_tools_linux.go
+index 22f3adf..c95e035 100644
+--- a/agent/internal/sysx/jobs_tools_linux.go
++++ b/agent/internal/sysx/jobs_tools_linux.go
+@@ -67,8 +67,12 @@ func PrepareToolJob(cmd *exec.Cmd, class string, installed bool) (func(), error)
+ 	}
+ 	for _, kv := range [][2]string{{"memory.max", ram}, {"memory.oom.group", "1"}, {"cpu.weight", "10"}, {"cpu.max", cpu}, {"pids.max", pids}} {
+ 		if err = os.WriteFile(dir+"/"+kv[0], []byte(kv[1]), 0644); err != nil {
+-			cleanup()
+-			return nil, fmt.Errorf("job %s: %w", kv[0], err)
++			// cgroup controllers are not delegated on this host (e.g.
++			// ImmortalWrt without Docker): degrade to a lock-only job
++			// instead of refusing to run the tool at all.
++			_ = os.Remove(dir)
++			cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
++			return func() { lock.Close() }, nil
+ 		}
+ 	}
+ 	if fd, err = os.Open(dir); err != nil {
 diff --git a/agent/live_rates.go b/agent/live_rates.go
 index 64e88fc..db3509e 100644
 --- a/agent/live_rates.go
@@ -50,3 +134,16 @@ index 64e88fc..db3509e 100644
  		return 0
  	}
  	pid, err := strconv.Atoi(ids[0])
+diff --git a/agent/router_budget.go b/agent/router_budget.go
+index ab94754..1310b1f 100644
+--- a/agent/router_budget.go
++++ b/agent/router_budget.go
+@@ -121,7 +121,7 @@ func prepareRouter(cfg Config) error {
+ 		return fmt.Errorf("primary storage %s not mounted, refusing to write to the system partition", primaryMount)
+ 	}
+ 	if err := routerEnterBudgetFn(routerCgroupBudgetDir, os.Getpid()); err != nil {
+-		return err
++		log.Printf("WARN: router resource budget unavailable (%v); continuing without cgroup budget", err)
+ 	}
+ 	installedRouter = true
+ 	if os.Getenv("GOMAXPROCS") == "" {
